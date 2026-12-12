@@ -72,6 +72,14 @@ class TickerBaseline(Base):
     stale_count : int
         Consecutive polls with unchanged price and zero volume.
     sample_count : int
+    last_polled_at : datetime.datetime or None
+        When the last poll ran (UTC). A poll whose previous one came before
+        the latest market open is the first of its session.
+    gap_mean, gap_variance : float
+        Decayed baseline of the overnight gap, `abs(open - last close) /
+        last close`, updated once per session.
+    gap_count : int
+        Sessions of gap history.
     updated_at : datetime.datetime
     """
 
@@ -95,6 +103,10 @@ class TickerBaseline(Base):
     last_spread: Mapped[float | None] = mapped_column(Float, nullable=True)
     stale_count: Mapped[int] = mapped_column(Integer, default=0)
     sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    gap_mean: Mapped[float] = mapped_column(Float, default=0.0)
+    gap_variance: Mapped[float] = mapped_column(Float, default=0.0)
+    gap_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     @property
@@ -145,6 +157,19 @@ class TickerBaseline(Base):
         if self.sample_count < 2:
             return 0.0
         return self.delta_variance ** 0.5
+
+    @property
+    def gap_stddev(self) -> float:
+        """Standard deviation of the overnight gap.
+
+        Returns
+        -------
+        float
+            0.0 if fewer than 2 sessions have been recorded.
+        """
+        if self.gap_count < 2:
+            return 0.0
+        return self.gap_variance ** 0.5
 
 
 class Alert(Base):

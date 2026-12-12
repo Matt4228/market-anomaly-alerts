@@ -3,13 +3,18 @@ independent per-ticker series (price, volume, spread, tick-to-tick delta),
 plus a separate stale/halted-quote check. See `check_anomaly` for the
 live detection path and `synthetic_anomalous_sample` for the read-only
 path used by the manual test-trigger endpoint.
+
+path used by the manual test-trigger endpoint. The first poll of each
+session also runs the after-hours drift check (`_check_drift`).
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.market_hours import latest_session_open
 from app.models import TickerBaseline
 
 
@@ -30,6 +35,9 @@ class AnomalyResult:
     stale_count : int
     baseline_snapshot : dict
         Mean/stddev per series at this point, for alert context capture.
+    drift : dict or None
+        Set on the first poll of a session: `gap_pct`, `previous_price`,
+        `z` (None while the ticker is still learning) and `learning`.
     """
 
     is_anomaly: bool
@@ -39,6 +47,7 @@ class AnomalyResult:
     stale: bool = False
     stale_count: int = 0
     baseline_snapshot: dict = field(default_factory=dict)
+    drift: dict | None = None
 
 
 def _effective_stddev(stddev: float, scale: float) -> float:
@@ -100,6 +109,49 @@ def _decay_update(mean: float, variance: float, count: int, value: float, half_l
     return new_mean, new_variance
 
 
+def _as_utc(moment: datetime) -> datetime:
+    """Treat a naive datetime as UTC. SQLite (in tests) drops the timezone
+    on the way back out, and every time stored here is UTC."""
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
+def _check_drift(baseline: TickerBaseline, price: float, zscore_threshold: float) -> tuple[dict, bool]:
+    """Score the overnight gap on the first poll of a session, then fold
+    it into the ticker's gap baseline (check first, then update).
+
+    Until the ticker has `afterhours_drift_min_sessions` sessions of
+    history, a gap fires at the fixed `afterhours_drift_fallback_pct`;
+    after that it is a z-score against the ticker's own normal gap.
+
+    Parameters
+    ----------
+    baseline : TickerBaseline
+        `last_price` is still the previous session's last price.
+    price : float
+        The opening price.
+    zscore_threshold : float
+
+    Returns
+    -------
+    tuple of (dict, bool)
+        The `AnomalyResult.drift` details, and whether the alert fires.
+    """
+    gap_pct = abs(price - baseline.last_price) / baseline.last_price
+    if baseline.gap_count >= settings.afterhours_drift_min_sessions:
+        z = abs(gap_pct - baseline.gap_mean) / _effective_stddev(baseline.gap_stddev, 1.0)
+        fired = z >= zscore_threshold
+    else:
+        z = None
+        fired = gap_pct >= settings.afterhours_drift_fallback_pct
+
+    baseline.gap_count += 1
+    baseline.gap_mean, baseline.gap_variance = _decay_update(
+        baseline.gap_mean, baseline.gap_variance, baseline.gap_count, gap_pct, settings.gap_half_life_sessions
+    )
+    drift = {"gap_pct": gap_pct, "previous_price": baseline.last_price, "z": z, "learning": z is None}
+    return drift, fired
+
+
 def check_anomaly(
     db: Session,
     ticker: str,
@@ -109,6 +161,7 @@ def check_anomaly(
     ask: float,
     zscore_threshold: float,
     stale_threshold: int,
+    now: datetime | None = None,
 ) -> AnomalyResult:
     """Compare a new tick against the ticker's baseline, then update it.
 
@@ -120,6 +173,10 @@ def check_anomaly(
 
     All four series share one sample_count, since they're always observed
     together (one poll = one price + volume + bid + ask reading).
+
+    The first poll of a session measures the overnight gap, not a
+    5-minute move, so it skips the price and volatility signals and the
+    delta update, and runs the after-hours drift check instead.
 
     Parameters
     ----------
@@ -137,11 +194,15 @@ def check_anomaly(
     stale_threshold : int
         Consecutive unchanged-tick count above which the ticker is
         flagged as stale/halted.
+    now : datetime, optional
+        When this poll ran, by default the current time. Decides whether
+        this is the first poll of a session.
 
     Returns
     -------
     AnomalyResult
     """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     spread = ask - bid
     baseline = db.get(TickerBaseline, ticker)
     if baseline is None:
@@ -160,6 +221,7 @@ def check_anomaly(
             last_spread=spread,
             stale_count=0,
             sample_count=1,
+            last_polled_at=now,
         )
         db.add(baseline)
         db.commit()
@@ -168,19 +230,28 @@ def check_anomaly(
     previous_price = baseline.last_price if baseline.last_price is not None else price
     delta = abs(price - previous_price)
     is_stale_tick = price == previous_price and volume == 0
+    first_of_session = (
+        baseline.last_polled_at is not None and _as_utc(baseline.last_polled_at) < latest_session_open(now)
+    )
+
+    drift, drift_fired = None, False
+    if first_of_session and baseline.last_price:
+        drift, drift_fired = _check_drift(baseline, price, zscore_threshold)
 
     signals: dict[str, float] = {}
     if baseline.sample_count >= 2:
-        signals["price"] = abs(price - baseline.mean) / _effective_stddev(baseline.stddev, price)
+        if not first_of_session:
+            signals["price"] = abs(price - baseline.mean) / _effective_stddev(baseline.stddev, price)
         signals["volume"] = abs(volume - baseline.volume_mean) / _effective_stddev(
             baseline.volume_stddev, max(volume, 1.0)
         )
         signals["spread"] = abs(spread - baseline.spread_mean) / _effective_stddev(
             baseline.spread_stddev, max(price, 1.0)
         )
-        signals["volatility"] = abs(delta - baseline.delta_mean) / _effective_stddev(
-            baseline.delta_stddev, max(price, 1.0)
-        )
+        if not first_of_session:
+            signals["volatility"] = abs(delta - baseline.delta_mean) / _effective_stddev(
+                baseline.delta_stddev, max(price, 1.0)
+            )
 
     baseline.sample_count += 1
     half_life = settings.baseline_half_life_polls
@@ -192,17 +263,23 @@ def check_anomaly(
     baseline.spread_mean, baseline.spread_variance = _decay_update(
         baseline.spread_mean, baseline.spread_variance, n, spread, half_life
     )
-    baseline.delta_mean, baseline.delta_variance = _decay_update(
-        baseline.delta_mean, baseline.delta_variance, n, delta, half_life
-    )
+    if not first_of_session:
+        baseline.delta_mean, baseline.delta_variance = _decay_update(
+            baseline.delta_mean, baseline.delta_variance, n, delta, half_life
+        )
     baseline.last_price = price
     baseline.last_volume = volume
     baseline.last_spread = spread
     baseline.stale_count = baseline.stale_count + 1 if is_stale_tick else 0
+    baseline.last_polled_at = now
     db.commit()
 
     enough_samples = baseline.sample_count > 5
     triggered = [name for name, z in signals.items() if enough_samples and z >= zscore_threshold]
+    if drift is not None and drift["z"] is not None:
+        signals["afterhours_drift"] = drift["z"]
+    if drift_fired:
+        triggered.insert(0, "afterhours_drift")
     is_stale = enough_samples and baseline.stale_count >= stale_threshold
 
     if is_stale:
@@ -214,7 +291,7 @@ def check_anomaly(
 
     return AnomalyResult(
         is_anomaly=bool(triggered) or is_stale,
-        z_score=max((signals[name] for name in triggered), default=0.0),
+        z_score=max((signals.get(name, 0.0) for name in triggered), default=0.0),
         kind=kind,
         signals=signals,
         stale=is_stale,
@@ -228,6 +305,7 @@ def check_anomaly(
             "spread_stddev": baseline.spread_stddev,
             "sample_count": baseline.sample_count,
         },
+        drift=drift,
     )
 
 
