@@ -359,13 +359,14 @@ def synthetic_anomalous_sample(db: Session, ticker: str, zscore_threshold: float
     ticker : str
     zscore_threshold : float
         The synthetic value is sized to land one std dev past this.
-    kind : {"price", "volume", "spread", "volatility"}, optional
+    kind : {"price", "volume", "spread", "volatility", "afterhours_drift"}, optional
         Which signal to synthesize, by default "price".
 
     Returns
     -------
     dict
         `{"kind", "value", "z_score"}` on success, or
+        (plus `previous_price` and `learning` for "afterhours_drift", whose value is a gap fraction)
         `{"error", "sample_count"}` if there isn't enough baseline data
         yet - callers use this to report real progress ("3/6 samples so
         far") instead of a flat "no baseline" message.
@@ -376,6 +377,19 @@ def synthetic_anomalous_sample(db: Session, ticker: str, zscore_threshold: float
     if baseline.sample_count <= 5:
         return {"error": "insufficient_samples", "sample_count": baseline.sample_count}
 
+    if kind == "afterhours_drift":
+        learning = baseline.gap_count < settings.afterhours_drift_min_sessions
+        if learning:
+            gap = 2 * settings.afterhours_drift_fallback_pct
+            z_score = 0.0
+        else:
+            effective_stddev = _effective_stddev(baseline.gap_stddev, 1.0)
+            gap = baseline.gap_mean + effective_stddev * (zscore_threshold + 1)
+            z_score = abs(gap - baseline.gap_mean) / effective_stddev
+        return {
+            "kind": kind, "value": gap, "z_score": z_score, 
+            "previous_price": baseline.last_price, "learning": learning
+        }
     if kind == "volume":
         effective_stddev = _effective_stddev(baseline.volume_stddev, max(baseline.volume_mean, 1.0))
         synthetic_value = baseline.volume_mean + effective_stddev * (zscore_threshold + 1)

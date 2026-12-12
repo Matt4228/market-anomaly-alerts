@@ -219,3 +219,18 @@ def test_mid_session_poll_is_not_first_of_session(db_session):
 def test_first_poll_after_seed_runs_no_drift_check(db_session):
     _tick_at(db_session, ny(2026, 10, 22, 9, 30), 100.0)  # seed: no previous session
     assert _tick_at(db_session, ny(2026, 10, 22, 9, 35), 103.0).drift is None
+
+
+def test_synthetic_drift_learning_uses_twice_the_fallback(db_session):
+    _seed_wednesday(db_session)
+    result = synthetic_anomalous_sample(db_session, "AAPL", zscore_threshold=3.0, kind="afterhours_drift")
+    assert result["learning"] is True
+    assert result["value"] == pytest.approx(0.04)
+    assert result["previous_price"] == 100.0
+
+
+def test_synthetic_drift_learned_lands_past_threshold(db_session):
+    _learned_baseline(db_session, gap_variance=0.002**2)
+    result = synthetic_anomalous_sample(db_session, "AAPL", zscore_threshold=3.0, kind="afterhours_drift")
+    assert result["learning"] is False
+    assert result["z_score"] == pytest.approx(4.0)  # threshold + 1, same as the other kinds

@@ -345,7 +345,7 @@ async def trigger_test_alert(ticker: str, kind: str = "price") -> dict:
     Parameters
     ----------
     ticker : str
-    kind : {"price", "volume", "spread", "volatility"}, optional
+    kind : {"afterhours_drift", "price", "volume", "spread", "volatility"}, optional
         Which signal to synthesize, by default "price".
 
     Returns
@@ -375,9 +375,20 @@ async def trigger_test_alert(ticker: str, kind: str = "price") -> dict:
 
     synthetic_value = sample["value"]
     z_score = sample["z_score"]
-    result = AnomalyResult(is_anomaly=True, z_score=z_score, kind=kind, signals={kind: z_score})
-
+    drift = None
+    signals = {kind: z_score}
     price = synthetic_value if kind == "price" else 0.0
+    if kind == "afterhours_drift":
+        learning = sample["learning"]
+        drift = {
+            "gap_pct": synthetic_value,
+            "previous_price": sample["previous_price"],
+            "z": None if learning else z_score,
+            "learning": learning,
+        }
+        signals = {} if learning else signals
+        price = sample["previous_price"] * (1 + synthetic_value)
+    result = AnomalyResult(is_anomaly=True, z_score=z_score, kind=kind, signals=signals, drift=drift)
     volume = synthetic_value if kind == "volume" else 0.0
     spread = synthetic_value if kind == "spread" else 0.0
     message = _build_message(ticker, result, price, volume, spread, config.anomaly_zscore_threshold, prefix="[TEST] ")
