@@ -1,4 +1,4 @@
-"""Anomaly detection: Welford's incremental algorithm applied to four
+"""Anomaly detection: an exponentially decayed mean and variance applied to four
 independent per-ticker series (price, volume, spread, tick-to-tick delta),
 plus a separate stale/halted-quote check. See `check_anomaly` for the
 live detection path and `synthetic_anomalous_sample` for the read-only
@@ -65,30 +65,39 @@ def _effective_stddev(stddev: float, scale: float) -> float:
     return max(stddev, scale * settings.min_stddev_fraction)
 
 
-def _welford_update(mean: float, variance_sum: float, count: int, value: float) -> tuple[float, float]:
-    """One step of Welford's online mean/variance algorithm.
+def _decay_update(mean: float, variance: float, count: int, value: float, half_life: float) -> tuple[float, float]:
+    """One step of an exponentially decayed mean and variance.
+
+    Each update gives the new value a fixed weight `alpha`, set by the
+    half-life, so a reading's influence halves every `half_life` updates.
+    Early on, `1 / count` is larger than `alpha`; using the larger of the
+    two makes the first updates a plain running average (so the first
+    reading doesn't dominate), switching to pure decay after about
+    `1 / alpha` updates.
 
     Parameters
     ----------
     mean : float
-        Running mean before this update.
-    variance_sum : float
-        Running sum of squared differences from the mean (M2).
+        Mean before this update.
+    variance : float
+        Variance before this update.
     count : int
         Sample count *after* including `value`.
     value : float
         The new observation.
+    half_life : float
+        Updates for a reading's weight to halve.
 
     Returns
     -------
     tuple of (float, float)
-        Updated (mean, variance_sum).
+        Updated (mean, variance).
     """
-    delta = value - mean
-    new_mean = mean + delta / count
-    delta2 = value - new_mean
-    new_variance_sum = variance_sum + delta * delta2
-    return new_mean, new_variance_sum
+    alpha = max(1 - 0.5 ** (1 / half_life), 1 / count)
+    diff = value - mean
+    new_mean = mean + alpha * diff
+    new_variance = (1 - alpha) * (variance + alpha * diff * diff)
+    return new_mean, new_variance
 
 
 def check_anomaly(
@@ -105,7 +114,7 @@ def check_anomaly(
 
     Compares price, volume, bid/ask spread, and tick-to-tick change
     magnitude against the baseline BEFORE folding them in, then updates
-    all four via Welford's algorithm. Checking first matters: scoring
+    all four via _decay_update. Checking first matters: scoring
     against a baseline that already includes the current point would
     dampen the very deviation we're trying to detect.
 
@@ -139,13 +148,13 @@ def check_anomaly(
         baseline = TickerBaseline(
             ticker=ticker,
             mean=price,
-            variance_sum=0.0,
+            variance=0.0,
             volume_mean=volume,
-            volume_variance_sum=0.0,
+            volume_variance=0.0,
             spread_mean=spread,
-            spread_variance_sum=0.0,
+            spread_variance=0.0,
             delta_mean=0.0,
-            delta_variance_sum=0.0,
+            delta_variance=0.0,
             last_price=price,
             last_volume=volume,
             last_spread=spread,
@@ -174,17 +183,17 @@ def check_anomaly(
         )
 
     baseline.sample_count += 1
-    baseline.mean, baseline.variance_sum = _welford_update(
-        baseline.mean, baseline.variance_sum, baseline.sample_count, price
+    half_life = settings.baseline_half_life_polls
+    n = baseline.sample_count
+    baseline.mean, baseline.variance = _decay_update(baseline.mean, baseline.variance, n, price, half_life)
+    baseline.volume_mean, baseline.volume_variance = _decay_update(
+        baseline.volume_mean, baseline.volume_variance, n, volume, half_life
     )
-    baseline.volume_mean, baseline.volume_variance_sum = _welford_update(
-        baseline.volume_mean, baseline.volume_variance_sum, baseline.sample_count, volume
+    baseline.spread_mean, baseline.spread_variance = _decay_update(
+        baseline.spread_mean, baseline.spread_variance, n, spread, half_life
     )
-    baseline.spread_mean, baseline.spread_variance_sum = _welford_update(
-        baseline.spread_mean, baseline.spread_variance_sum, baseline.sample_count, spread
-    )
-    baseline.delta_mean, baseline.delta_variance_sum = _welford_update(
-        baseline.delta_mean, baseline.delta_variance_sum, baseline.sample_count, delta
+    baseline.delta_mean, baseline.delta_variance = _decay_update(
+        baseline.delta_mean, baseline.delta_variance, n, delta, half_life
     )
     baseline.last_price = price
     baseline.last_volume = volume

@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     min_stddev_fraction : float
         Floor applied to baseline stddev (relative to the metric's scale)
         so near-zero variance can't produce a meaningless huge z-score.
+    baseline_half_life_polls : float
+        How many polls it takes for a reading's weight in the baselines to
+        halve (exponential decay). 78 is one trading day at 5-minute polls.
     rate_limit_capacity, rate_limit_refill_per_sec : int, float
         Token bucket sizing for outbound provider calls.
     price_cache_ttl_seconds : int
@@ -59,6 +62,7 @@ class Settings(BaseSettings):
     alert_cooldown_minutes: int = 30
     anomaly_zscore_threshold: float = 3.0
     min_stddev_fraction: float = 0.0005
+    baseline_half_life_polls: float = 78
     stale_threshold: int = 3
     reconciliation_tolerance: float = 0.02
 

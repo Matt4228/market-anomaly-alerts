@@ -1,8 +1,8 @@
 import pytest
 
 from app.detector import (
+    _decay_update,
     _effective_stddev,
-    _welford_update,
     check_anomaly,
     current_zscores,
     synthetic_anomalous_sample,
@@ -25,14 +25,22 @@ def test_effective_stddev_keeps_real_stddev_when_above_the_floor():
     assert _effective_stddev(stddev=5.0, scale=100.0) == 5.0
 
 
-def test_welford_update_matches_known_mean_and_sample_variance():
-    # 2, 4, 4, 4, 5, 5, 7, 9 -> mean=5.0, sample variance (ddof=1)=32/7
+def test_decay_update_warm_up_is_a_plain_average():
+    # Long half-life, so every step is in warm-up (alpha_n = 1/n): plain mean and population variance
     values = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
-    mean, variance_sum = 0.0, 0.0
-    for i, value in enumerate(values, start=1):
-        mean, variance_sum = _welford_update(mean, variance_sum, i, value)
-    assert mean == 5.0
-    assert variance_sum / (len(values) - 1) == pytest.approx(32 / 7)
+    mean, variance = 0.0, 0.0
+    for n, value in enumerate(values, start=1):
+        mean, variance = _decay_update(mean, variance, n, value, half_life=1000)
+    assert mean == pytest.approx(5.0)
+    assert variance == pytest.approx(4.0)
+
+
+def test_decay_update_follows_a_level_shift():
+    # Cumulative stats after 50 at 100 and 10 at 200 would sit near 116.7
+    mean, variance = 0.0, 0.0
+    for n, value in enumerate([100.0] * 50 + [200.0] * 10, start=1):
+        mean, variance = _decay_update(mean, variance, n, value, half_life=2)
+    assert mean > 195.0
 
 
 def test_check_anomaly_first_tick_seeds_baseline_without_flagging(db_session):
@@ -80,7 +88,7 @@ def test_check_anomaly_flags_stale_after_threshold_unchanged_zero_volume_ticks(d
 
 
 def test_current_zscores_is_empty_before_two_samples():
-    baseline = TickerBaseline(ticker="AAPL", mean=100.0, variance_sum=0.0, sample_count=1, last_price=100.0)
+    baseline = TickerBaseline(ticker="AAPL", mean=100.0, variance=0.0, sample_count=1, last_price=100.0)
     assert current_zscores(baseline) == {}
 
 
