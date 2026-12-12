@@ -2,8 +2,6 @@
 independent per-ticker series (price, volume, spread, tick-to-tick delta),
 plus a separate stale/halted-quote check. See `check_anomaly` for the
 live detection path and `synthetic_anomalous_sample` for the read-only
-path used by the manual test-trigger endpoint.
-
 path used by the manual test-trigger endpoint. The first poll of each
 session also runs the after-hours drift check (`_check_drift`).
 """

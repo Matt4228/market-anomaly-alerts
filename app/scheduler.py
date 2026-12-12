@@ -138,7 +138,7 @@ def _describe_signal(name: str, z: float, price: float, volume: float, spread: f
 
     Parameters
     ----------
-    name : {"price", "volume", "spread", "volatility"}
+    name : {"price", "volume", "spread", "volatility"} (after-hours drift is described by_describe_drift)
     z : float
     price, volume, spread : float
 
@@ -155,6 +155,43 @@ def _describe_signal(name: str, z: float, price: float, volume: float, spread: f
     if name == "volatility":
         return f"tick-to-tick volatility {z:.1f} std devs above normal"
     return f"{name} z={z:.1f}"
+
+
+def _describe_drift(drift: dict, price: float) -> str:
+    """Render an after-hours drift alert as a phrase for the alert message.
+
+    Parameters
+    ----------
+    drift : dict
+        `AnomalyResult.drift`: `gap_pct`, `previous_price`, `z`, `learning`.
+    price : float
+        The opening price.
+
+    Returns
+    -------
+    str
+    """
+    opened = f"opened {drift['gap_pct']:.1%} from the last close (${drift['previous_price']:.2f} -> ${price:.2f})"
+    if drift["learning"]:
+        threshold = f"{settings.afterhours_drift_fallback_pct:.0%}"
+        return f"{opened}, over the {threshold} threshold while it learns this ticker's normal overnight move"
+    return f"{opened}, unusual for this ticker (z = {drift['z']:.1f})"
+
+
+def _describe_triggered(result: AnomalyResult, price: float, volume: float, spread: float) -> str:
+    """Describe every signal named in `result.kind` (except "stale"), joined with "; ".
+
+    Reads the triggered signals from `kind` rather than re-checking each
+    z-score against the threshold: the detector already decided, and an
+    after-hours drift alert in its learning phase has no z-score at all.
+    """
+    parts = []
+    for name in result.kind.split("+"):
+        if name == "afterhours_drift" and result.drift:
+            parts.append(_describe_drift(result.drift, price))
+        elif name in result.signals:
+            parts.append(_describe_signal(name, result.signals[name], price, volume, spread))
+    return "; ".join(parts)
 
 
 def _build_message(
@@ -182,19 +219,13 @@ def _build_message(
     -------
     str
     """
+    descriptions = _describe_triggered(result, price, volume, spread)
     if result.stale:
         base = (
             f"{ticker} looks halted/stale - no price movement and zero volume "
             f"for {result.stale_count} consecutive polls"
         )
-        triggered_others = [name for name in result.signals if name in result.kind.split("+")]
-        if triggered_others:
-            extra = "; ".join(_describe_signal(n, result.signals[n], price, volume, spread) for n in triggered_others)
-            return f"{prefix}{base} (also: {extra})"
-        return f"{prefix}{base}"
-
-    triggered = [name for name in result.signals if result.signals[name] >= zscore_threshold]
-    descriptions = "; ".join(_describe_signal(n, result.signals[n], price, volume, spread) for n in triggered)
+        return f"{prefix}{base} (also: {descriptions})" if descriptions else f"{prefix}{base}"
     return f"{prefix}{ticker} {descriptions}"
 
 
