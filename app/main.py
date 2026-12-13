@@ -336,7 +336,7 @@ async def ticker_fundamentals(ticker: str):
     return await fetch_fundamentals(ticker.upper())
 
 
-TEST_ALERT_KINDS = ("price", "volume", "spread", "volatility")
+TEST_ALERT_KINDS = ("price", "volume", "spread", "volatility", "afterhours_drift")
 
 
 @app.post("/debug/test-alert/{ticker}", dependencies=admin_only)
@@ -344,7 +344,7 @@ async def test_alert(ticker: str, kind: str = "price"):
     """Demo/testing only - fires a real alert through the same storage,
     broadcast, and Slack code path as a genuine detection, using a
     synthetic value instead of waiting on real market volatility.
-    kind: "price" (default), "volume", "spread", or "volatility".
+    kind: "price" (default), "volume", "spread", "volatility", "afterhours_drift".
     ("stale" isn't synthesizable as a single value - it's a multi-poll
     state, exercised only by the real poll cycle.)
 
