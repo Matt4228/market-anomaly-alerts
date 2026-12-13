@@ -1,15 +1,18 @@
-"""Anomaly detection: Welford's incremental algorithm applied to four
+"""Anomaly detection: an exponentially decayed mean and variance applied to four
 independent per-ticker series (price, volume, spread, tick-to-tick delta),
 plus a separate stale/halted-quote check. See `check_anomaly` for the
 live detection path and `synthetic_anomalous_sample` for the read-only
-path used by the manual test-trigger endpoint.
+path used by the manual test-trigger endpoint. The first poll of each
+session also runs the after-hours drift check (`_check_drift`).
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.market_hours import latest_session_open
 from app.models import TickerBaseline
 
 
@@ -30,6 +33,9 @@ class AnomalyResult:
     stale_count : int
     baseline_snapshot : dict
         Mean/stddev per series at this point, for alert context capture.
+    drift : dict or None
+        Set on the first poll of a session: `gap_pct`, `previous_price`,
+        `z` (None while the ticker is still learning) and `learning`.
     """
 
     is_anomaly: bool
@@ -39,6 +45,7 @@ class AnomalyResult:
     stale: bool = False
     stale_count: int = 0
     baseline_snapshot: dict = field(default_factory=dict)
+    drift: dict | None = None
 
 
 def _effective_stddev(stddev: float, scale: float) -> float:
@@ -65,30 +72,82 @@ def _effective_stddev(stddev: float, scale: float) -> float:
     return max(stddev, scale * settings.min_stddev_fraction)
 
 
-def _welford_update(mean: float, variance_sum: float, count: int, value: float) -> tuple[float, float]:
-    """One step of Welford's online mean/variance algorithm.
+def _decay_update(mean: float, variance: float, count: int, value: float, half_life: float) -> tuple[float, float]:
+    """One step of an exponentially decayed mean and variance.
+
+    Each update gives the new value a fixed weight `alpha`, set by the
+    half-life, so a reading's influence halves every `half_life` updates.
+    Early on, `1 / count` is larger than `alpha`; using the larger of the
+    two makes the first updates a plain running average (so the first
+    reading doesn't dominate), switching to pure decay after about
+    `1 / alpha` updates.
 
     Parameters
     ----------
     mean : float
-        Running mean before this update.
-    variance_sum : float
-        Running sum of squared differences from the mean (M2).
+        Mean before this update.
+    variance : float
+        Variance before this update.
     count : int
         Sample count *after* including `value`.
     value : float
         The new observation.
+    half_life : float
+        Updates for a reading's weight to halve.
 
     Returns
     -------
     tuple of (float, float)
-        Updated (mean, variance_sum).
+        Updated (mean, variance).
     """
-    delta = value - mean
-    new_mean = mean + delta / count
-    delta2 = value - new_mean
-    new_variance_sum = variance_sum + delta * delta2
-    return new_mean, new_variance_sum
+    alpha = max(1 - 0.5 ** (1 / half_life), 1 / count)
+    diff = value - mean
+    new_mean = mean + alpha * diff
+    new_variance = (1 - alpha) * (variance + alpha * diff * diff)
+    return new_mean, new_variance
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """Treat a naive datetime as UTC. SQLite (in tests) drops the timezone
+    on the way back out, and every time stored here is UTC."""
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
+def _check_drift(baseline: TickerBaseline, price: float, zscore_threshold: float) -> tuple[dict, bool]:
+    """Score the overnight gap on the first poll of a session, then fold
+    it into the ticker's gap baseline (check first, then update).
+
+    Until the ticker has `afterhours_drift_min_sessions` sessions of
+    history, a gap fires at the fixed `afterhours_drift_fallback_pct`;
+    after that it is a z-score against the ticker's own normal gap.
+
+    Parameters
+    ----------
+    baseline : TickerBaseline
+        `last_price` is still the previous session's last price.
+    price : float
+        The opening price.
+    zscore_threshold : float
+
+    Returns
+    -------
+    tuple of (dict, bool)
+        The `AnomalyResult.drift` details, and whether the alert fires.
+    """
+    gap_pct = abs(price - baseline.last_price) / baseline.last_price
+    if baseline.gap_count >= settings.afterhours_drift_min_sessions:
+        z = abs(gap_pct - baseline.gap_mean) / _effective_stddev(baseline.gap_stddev, 1.0)
+        fired = z >= zscore_threshold
+    else:
+        z = None
+        fired = gap_pct >= settings.afterhours_drift_fallback_pct
+
+    baseline.gap_count += 1
+    baseline.gap_mean, baseline.gap_variance = _decay_update(
+        baseline.gap_mean, baseline.gap_variance, baseline.gap_count, gap_pct, settings.gap_half_life_sessions
+    )
+    drift = {"gap_pct": gap_pct, "previous_price": baseline.last_price, "z": z, "learning": z is None}
+    return drift, fired
 
 
 def check_anomaly(
@@ -100,17 +159,22 @@ def check_anomaly(
     ask: float,
     zscore_threshold: float,
     stale_threshold: int,
+    now: datetime | None = None,
 ) -> AnomalyResult:
     """Compare a new tick against the ticker's baseline, then update it.
 
     Compares price, volume, bid/ask spread, and tick-to-tick change
     magnitude against the baseline BEFORE folding them in, then updates
-    all four via Welford's algorithm. Checking first matters: scoring
+    all four via _decay_update. Checking first matters: scoring
     against a baseline that already includes the current point would
     dampen the very deviation we're trying to detect.
 
     All four series share one sample_count, since they're always observed
     together (one poll = one price + volume + bid + ask reading).
+
+    The first poll of a session measures the overnight gap, not a
+    5-minute move, so it skips the price and volatility signals and the
+    delta update, and runs the after-hours drift check instead.
 
     Parameters
     ----------
@@ -128,29 +192,34 @@ def check_anomaly(
     stale_threshold : int
         Consecutive unchanged-tick count above which the ticker is
         flagged as stale/halted.
+    now : datetime, optional
+        When this poll ran, by default the current time. Decides whether
+        this is the first poll of a session.
 
     Returns
     -------
     AnomalyResult
     """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     spread = ask - bid
     baseline = db.get(TickerBaseline, ticker)
     if baseline is None:
         baseline = TickerBaseline(
             ticker=ticker,
             mean=price,
-            variance_sum=0.0,
+            variance=0.0,
             volume_mean=volume,
-            volume_variance_sum=0.0,
+            volume_variance=0.0,
             spread_mean=spread,
-            spread_variance_sum=0.0,
+            spread_variance=0.0,
             delta_mean=0.0,
-            delta_variance_sum=0.0,
+            delta_variance=0.0,
             last_price=price,
             last_volume=volume,
             last_spread=spread,
             stale_count=0,
             sample_count=1,
+            last_polled_at=now,
         )
         db.add(baseline)
         db.commit()
@@ -159,41 +228,56 @@ def check_anomaly(
     previous_price = baseline.last_price if baseline.last_price is not None else price
     delta = abs(price - previous_price)
     is_stale_tick = price == previous_price and volume == 0
+    first_of_session = (
+        baseline.last_polled_at is not None and _as_utc(baseline.last_polled_at) < latest_session_open(now)
+    )
+
+    drift, drift_fired = None, False
+    if first_of_session and baseline.last_price:
+        drift, drift_fired = _check_drift(baseline, price, zscore_threshold)
 
     signals: dict[str, float] = {}
     if baseline.sample_count >= 2:
-        signals["price"] = abs(price - baseline.mean) / _effective_stddev(baseline.stddev, price)
+        if not first_of_session:
+            signals["price"] = abs(price - baseline.mean) / _effective_stddev(baseline.stddev, price)
         signals["volume"] = abs(volume - baseline.volume_mean) / _effective_stddev(
             baseline.volume_stddev, max(volume, 1.0)
         )
         signals["spread"] = abs(spread - baseline.spread_mean) / _effective_stddev(
             baseline.spread_stddev, max(price, 1.0)
         )
-        signals["volatility"] = abs(delta - baseline.delta_mean) / _effective_stddev(
-            baseline.delta_stddev, max(price, 1.0)
-        )
+        if not first_of_session:
+            signals["volatility"] = abs(delta - baseline.delta_mean) / _effective_stddev(
+                baseline.delta_stddev, max(price, 1.0)
+            )
 
     baseline.sample_count += 1
-    baseline.mean, baseline.variance_sum = _welford_update(
-        baseline.mean, baseline.variance_sum, baseline.sample_count, price
+    half_life = settings.baseline_half_life_polls
+    n = baseline.sample_count
+    baseline.mean, baseline.variance = _decay_update(baseline.mean, baseline.variance, n, price, half_life)
+    baseline.volume_mean, baseline.volume_variance = _decay_update(
+        baseline.volume_mean, baseline.volume_variance, n, volume, half_life
     )
-    baseline.volume_mean, baseline.volume_variance_sum = _welford_update(
-        baseline.volume_mean, baseline.volume_variance_sum, baseline.sample_count, volume
+    baseline.spread_mean, baseline.spread_variance = _decay_update(
+        baseline.spread_mean, baseline.spread_variance, n, spread, half_life
     )
-    baseline.spread_mean, baseline.spread_variance_sum = _welford_update(
-        baseline.spread_mean, baseline.spread_variance_sum, baseline.sample_count, spread
-    )
-    baseline.delta_mean, baseline.delta_variance_sum = _welford_update(
-        baseline.delta_mean, baseline.delta_variance_sum, baseline.sample_count, delta
-    )
+    if not first_of_session:
+        baseline.delta_mean, baseline.delta_variance = _decay_update(
+            baseline.delta_mean, baseline.delta_variance, n, delta, half_life
+        )
     baseline.last_price = price
     baseline.last_volume = volume
     baseline.last_spread = spread
     baseline.stale_count = baseline.stale_count + 1 if is_stale_tick else 0
+    baseline.last_polled_at = now
     db.commit()
 
     enough_samples = baseline.sample_count > 5
     triggered = [name for name, z in signals.items() if enough_samples and z >= zscore_threshold]
+    if drift is not None and drift["z"] is not None:
+        signals["afterhours_drift"] = drift["z"]
+    if drift_fired:
+        triggered.insert(0, "afterhours_drift")
     is_stale = enough_samples and baseline.stale_count >= stale_threshold
 
     if is_stale:
@@ -205,7 +289,7 @@ def check_anomaly(
 
     return AnomalyResult(
         is_anomaly=bool(triggered) or is_stale,
-        z_score=max((signals[name] for name in triggered), default=0.0),
+        z_score=max((signals.get(name, 0.0) for name in triggered), default=0.0),
         kind=kind,
         signals=signals,
         stale=is_stale,
@@ -219,6 +303,7 @@ def check_anomaly(
             "spread_stddev": baseline.spread_stddev,
             "sample_count": baseline.sample_count,
         },
+        drift=drift,
     )
 
 
@@ -274,13 +359,14 @@ def synthetic_anomalous_sample(db: Session, ticker: str, zscore_threshold: float
     ticker : str
     zscore_threshold : float
         The synthetic value is sized to land one std dev past this.
-    kind : {"price", "volume", "spread", "volatility"}, optional
+    kind : {"price", "volume", "spread", "volatility", "afterhours_drift"}, optional
         Which signal to synthesize, by default "price".
 
     Returns
     -------
     dict
         `{"kind", "value", "z_score"}` on success, or
+        (plus `previous_price` and `learning` for "afterhours_drift", whose value is a gap fraction)
         `{"error", "sample_count"}` if there isn't enough baseline data
         yet - callers use this to report real progress ("3/6 samples so
         far") instead of a flat "no baseline" message.
@@ -291,6 +377,19 @@ def synthetic_anomalous_sample(db: Session, ticker: str, zscore_threshold: float
     if baseline.sample_count <= 5:
         return {"error": "insufficient_samples", "sample_count": baseline.sample_count}
 
+    if kind == "afterhours_drift":
+        learning = baseline.gap_count < settings.afterhours_drift_min_sessions
+        if learning:
+            gap = 2 * settings.afterhours_drift_fallback_pct
+            z_score = 0.0
+        else:
+            effective_stddev = _effective_stddev(baseline.gap_stddev, 1.0)
+            gap = baseline.gap_mean + effective_stddev * (zscore_threshold + 1)
+            z_score = abs(gap - baseline.gap_mean) / effective_stddev
+        return {
+            "kind": kind, "value": gap, "z_score": z_score, 
+            "previous_price": baseline.last_price, "learning": learning
+        }
     if kind == "volume":
         effective_stddev = _effective_stddev(baseline.volume_stddev, max(baseline.volume_mean, 1.0))
         synthetic_value = baseline.volume_mean + effective_stddev * (zscore_threshold + 1)

@@ -35,6 +35,19 @@ class Settings(BaseSettings):
     min_stddev_fraction : float
         Floor applied to baseline stddev (relative to the metric's scale)
         so near-zero variance can't produce a meaningless huge z-score.
+    baseline_half_life_polls : float
+        How many polls it takes for a reading's weight in the baselines to
+        halve (exponential decay). 78 is one trading day at 5-minute polls.
+    gap_half_life_sessions : float
+        Half-life, in sessions, of each ticker's baseline of overnight gaps
+        (the after-hours drift check learns once per session).
+    afterhours_drift_fallback_pct : float
+        Overnight gap (as a fraction, 0.02 = 2%) that fires an after-hours
+        drift alert while a ticker has fewer than
+        `afterhours_drift_min_sessions` sessions of gap history.
+    afterhours_drift_min_sessions : int
+        Sessions of gap history needed before the drift check switches
+        from the fallback percent to a z-score.
     rate_limit_capacity, rate_limit_refill_per_sec : int, float
         Token bucket sizing for outbound provider calls.
     price_cache_ttl_seconds : int
@@ -59,6 +72,10 @@ class Settings(BaseSettings):
     alert_cooldown_minutes: int = 30
     anomaly_zscore_threshold: float = 3.0
     min_stddev_fraction: float = 0.0005
+    baseline_half_life_polls: float = 78
+    gap_half_life_sessions: float = 20
+    afterhours_drift_fallback_pct: float = 0.02
+    afterhours_drift_min_sessions: int = 10
     stale_threshold: int = 3
     reconciliation_tolerance: float = 0.02
 

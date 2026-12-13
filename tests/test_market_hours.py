@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app import scheduler
-from app.market_hours import MARKET_TZ, is_market_open
+from app.market_hours import MARKET_TZ, is_market_open, latest_session_open
 
 
 def ny(*args):
@@ -35,6 +35,22 @@ def test_utc_input_respects_daylight_saving():
     assert not is_market_open(datetime(2026, 12, 15, 13, 30, tzinfo=timezone.utc))
     assert is_market_open(datetime(2026, 12, 15, 14, 30, tzinfo=timezone.utc))
 
+
+@pytest.mark.parametrize(
+    "moment, expected",
+    [
+        (ny(2026, 10, 21, 12, 0), ny(2026, 10, 21, 9, 30)),  # Wednesday midday: today's open
+        (ny(2026, 10, 21, 9, 30), ny(2026, 10, 21, 9, 30)),  # the open itself
+        (ny(2026, 10, 21, 9, 29), ny(2026, 10, 20, 9, 30)),  # before the open: yesterday's
+        (ny(2026, 10, 21, 20, 0), ny(2026, 10, 21, 9, 30)),  # evening: today's
+        (ny(2026, 10, 26, 9, 0), ny(2026, 10, 23, 9, 30)),  # Monday pre-open: Friday's
+        (ny(2026, 10, 25, 12, 0), ny(2026, 10, 23, 9, 30)),  # Sunday: Friday's
+        (ny(2026, 11, 27, 9, 0), ny(2026, 11, 25, 9, 30)),  # skips Thanksgiving (11-26)
+        (ny(2026, 4, 6, 9, 0), ny(2026, 4, 2, 9, 30)),  # skips Good Friday (04-03)
+    ],
+)
+def test_latest_session_open(moment, expected):
+    assert latest_session_open(moment) == expected
 
 async def test_poll_cycle_skips_when_market_closed(monkeypatch):
     monkeypatch.setattr(scheduler.settings, "market_hours_only", True)

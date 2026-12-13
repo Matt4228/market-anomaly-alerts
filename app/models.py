@@ -49,9 +49,9 @@ class PriceHistory(Base):
 
 
 class TickerBaseline(Base):
-    """Running mean/stddev per ticker (Welford's algorithm), so anomaly
-    checks compare against an incrementally updated baseline instead of
-    rescanning full price history on every poll.
+    """Mean/stddev per ticker, exponentially decayed so older polls count
+    for less (see `_decay_update` in `app/detector.py`). Each anomaly check
+    updates stored aggregates instead of rescanning price history.
 
     Four independent series share one `sample_count`, since they're
     always observed together: price, volume, bid/ask spread, and
@@ -60,11 +60,11 @@ class TickerBaseline(Base):
     Attributes
     ----------
     ticker : str
-    mean, variance_sum : float
-        Running price mean and M2 (Welford's algorithm).
-    volume_mean, volume_variance_sum : float
-    spread_mean, spread_variance_sum : float
-    delta_mean, delta_variance_sum : float
+    mean, variance : float
+        Decayed price mean and variance.
+    volume_mean, volume_variance : float
+    spread_mean, spread_variance : float
+    delta_mean, delta_variance : float
         Baseline of `abs(price - previous_price)` per poll.
     last_price, last_volume, last_spread : float or None
         Most recent observed values, used for display backfill and as
@@ -72,6 +72,14 @@ class TickerBaseline(Base):
     stale_count : int
         Consecutive polls with unchanged price and zero volume.
     sample_count : int
+    last_polled_at : datetime.datetime or None
+        When the last poll ran (UTC). A poll whose previous one came before
+        the latest market open is the first of its session.
+    gap_mean, gap_variance : float
+        Decayed baseline of the overnight gap, `abs(open - last close) /
+        last close`, updated once per session.
+    gap_count : int
+        Sessions of gap history.
     updated_at : datetime.datetime
     """
 
@@ -79,27 +87,31 @@ class TickerBaseline(Base):
 
     ticker: Mapped[str] = mapped_column(String(16), primary_key=True)
     mean: Mapped[float] = mapped_column(Float, default=0.0)
-    variance_sum: Mapped[float] = mapped_column(Float, default=0.0)  # M2 in Welford's algorithm
+    variance: Mapped[float] = mapped_column(Float, default=0.0)  # decayed variance
     volume_mean: Mapped[float] = mapped_column(Float, default=0.0)
-    volume_variance_sum: Mapped[float] = mapped_column(Float, default=0.0)
+    volume_variance: Mapped[float] = mapped_column(Float, default=0.0)
     spread_mean: Mapped[float] = mapped_column(Float, default=0.0)
-    spread_variance_sum: Mapped[float] = mapped_column(Float, default=0.0)
+    spread_variance: Mapped[float] = mapped_column(Float, default=0.0)
     # "Volatility clustering" proxy: baseline of |price - previous_price| per
     # poll. A tick-to-tick change magnitude that's anomalously large relative
     # to its own history signals a shift in volatility regime, distinct from
     # any single price level being far from the mean.
     delta_mean: Mapped[float] = mapped_column(Float, default=0.0)
-    delta_variance_sum: Mapped[float] = mapped_column(Float, default=0.0)
+    delta_variance: Mapped[float] = mapped_column(Float, default=0.0)
     last_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_volume: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_spread: Mapped[float | None] = mapped_column(Float, nullable=True)
     stale_count: Mapped[int] = mapped_column(Integer, default=0)
     sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    gap_mean: Mapped[float] = mapped_column(Float, default=0.0)
+    gap_variance: Mapped[float] = mapped_column(Float, default=0.0)
+    gap_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     @property
     def stddev(self) -> float:
-        """Sample standard deviation of price, derived from `variance_sum`.
+        """Standard deviation of price, the square root of the decayed variance.
 
         Returns
         -------
@@ -108,11 +120,11 @@ class TickerBaseline(Base):
         """
         if self.sample_count < 2:
             return 0.0
-        return (self.variance_sum / (self.sample_count - 1)) ** 0.5
+        return self.variance ** 0.5
 
     @property
     def volume_stddev(self) -> float:
-        """Sample standard deviation of volume.
+        """Standard deviation of volume.
 
         Returns
         -------
@@ -120,11 +132,11 @@ class TickerBaseline(Base):
         """
         if self.sample_count < 2:
             return 0.0
-        return (self.volume_variance_sum / (self.sample_count - 1)) ** 0.5
+        return self.volume_variance ** 0.5
 
     @property
     def spread_stddev(self) -> float:
-        """Sample standard deviation of bid/ask spread.
+        """Standard deviation of bid/ask spread.
 
         Returns
         -------
@@ -132,11 +144,11 @@ class TickerBaseline(Base):
         """
         if self.sample_count < 2:
             return 0.0
-        return (self.spread_variance_sum / (self.sample_count - 1)) ** 0.5
+        return self.spread_variance ** 0.5
 
     @property
     def delta_stddev(self) -> float:
-        """Sample standard deviation of tick-to-tick delta magnitude.
+        """Standard deviation of tick-to-tick delta magnitude.
 
         Returns
         -------
@@ -144,7 +156,20 @@ class TickerBaseline(Base):
         """
         if self.sample_count < 2:
             return 0.0
-        return (self.delta_variance_sum / (self.sample_count - 1)) ** 0.5
+        return self.delta_variance ** 0.5
+
+    @property
+    def gap_stddev(self) -> float:
+        """Standard deviation of the overnight gap.
+
+        Returns
+        -------
+        float
+            0.0 if fewer than 2 sessions have been recorded.
+        """
+        if self.gap_count < 2:
+            return 0.0
+        return self.gap_variance ** 0.5
 
 
 class Alert(Base):

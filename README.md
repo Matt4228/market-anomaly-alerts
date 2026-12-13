@@ -1,9 +1,10 @@
 # Market Anomaly Alerts
 
 A Python backend that polls market data (via [OpenBB](https://openbb.co/)) and detects
-five independent kinds of anomaly against a per-ticker rolling baseline - price moves,
-volume spikes, bid/ask spread widening, tick-to-tick volatility clustering, and stale/halted
-quotes - plus a separate price reconciliation check against a second, independently-fetched
+six independent kinds of anomaly against a per-ticker baseline that decays old data - price
+moves, volume spikes, bid/ask spread widening, tick-to-tick volatility clustering, stale/halted
+quotes, and unusual overnight gaps at the open (after-hours drift) - plus a separate price
+reconciliation check against a second, independently-fetched
 reading of the same ticker. Pushes alerts out over WebSocket and Slack, with a live
 dashboard to watch it happen. Clicking a ticker opens a detail view (price chart with
 selectable range, dividends, next earnings); clicking an alert opens the actual context
@@ -45,9 +46,9 @@ flowchart TD
         Recon["fetch_reconciliation_price()\ndirect yfinance (secondary)"]
     end
 
-    Detector["detector.py\nWelford baseline + z-score\nprice / volume / spread / volatility / stale"]
+    Detector["detector.py\ndecayed baseline + z-score\nprice / volume / spread / volatility / stale\nafter-hours drift"]
 
-    subgraph DB["Postgres (Supabase)"]
+    subgraph DB["Postgres (Neon)"]
         TB[("ticker_baseline")]
         PH[("price_history")]
         AL[("alerts")]
@@ -100,9 +101,22 @@ reads/writes that let thresholds and the tracked-ticker set change without a red
 - **Short-TTL caching** (`app/cache.py`), on the order of seconds. Anomaly detection
   needs fresh data, so this isn't "cache aggressively" - it just collapses duplicate
   fetches for the same ticker within one cycle.
-- **Incremental baseline, not full-history rescans.** `TickerBaseline` maintains a
-  running mean/stddev per ticker via Welford's algorithm, so each anomaly check is O(1)
-  against stored aggregates instead of scanning `price_history`.
+- **Exponentially decayed baseline, not cumulative stats or full-history rescans.**
+  `TickerBaseline` keeps a mean and variance per ticker and updates them in O(1) per poll,
+  giving each reading a weight that halves every 78 polls (one trading day). An earlier
+  version used Welford's algorithm, which weighs all history equally, so the "rolling"
+  baseline never forgot: a stock that drifted from $180 to $220 kept scoring against a mean
+  that remembered $180. The first ~113 polls are a plain average (the weight is
+  `max(alpha, 1/n)`), so a new ticker isn't dominated by its first reading. Alternatives
+  considered: a fixed window of the last N polls (`price_history` has no bid/ask, so the
+  spread baseline couldn't be rebuilt, and each check would scan history) and a daily reset
+  (blind for the first half hour after the open, when things happen).
+- **After-hours drift as its own signal.** Polling skips closed hours, so the first poll of
+  a session measures last close to this open, about 17 hours of movement, not a 5-minute
+  move. Scored as tick-to-tick volatility, a plain 1% gap came out at z = 19. Now that poll
+  skips the price and volatility checks (and stays out of the tick-to-tick baseline) and is
+  instead compared with the ticker's own history of overnight gaps, decayed with a
+  20-session half-life. Until a ticker has 10 sessions of history it fires at a fixed 2%.
 - **Debounced alerts.** A per-ticker cooldown (default 30 min) means a ticker that stays
   anomalous for many consecutive polls fires one alert, not one per cycle.
 - **In-process WebSocket broadcast for the MVP.** `AlertManager` holds connections in a
@@ -113,10 +127,11 @@ reads/writes that let thresholds and the tracked-ticker set change without a red
   scale."
 - **Rule-based detection (z-score).** Keeps the MVP explainable. Swapping in a
   model later is a natural extension.
-- **Five signals tracked as independent series, one shared sample count** (price, volume,
-  bid/ask spread, tick-to-tick delta magnitude, and a stale-quote counter). A ticker can be
-  flagged for any combination - surfaced separately in the alert message (e.g.
-  `"price+volume"`) rather than collapsed into one generic "anomaly" score.
+- **Six signals tracked as independent series, one shared sample count** (price, volume,
+  bid/ask spread, tick-to-tick delta magnitude, a stale-quote counter, and the overnight gap
+  on the first poll of a session). A ticker can be flagged for any combination - surfaced
+  separately in the alert message (e.g. `"price+volume"`) rather than collapsed into one 
+  generic "anomaly" score.
   - **Spread** (`ask - bid`) is data we already fetch for the midpoint price calculation -
     tracking it as its own baseline cost nothing in new API calls, and a widening spread is
     a standard illiquidity/market-stress signal.
@@ -148,7 +163,7 @@ reads/writes that let thresholds and the tracked-ticker set change without a red
   WebSocket connection alive rather than re-establishing it on navigation. Charting is
   Chart.js via CDN (a real external dependency, a deliberate tradeoff for a working
   interactive chart in a few lines instead of hand-rolling SVG rendering).
-- **A manual test-trigger endpoint** (`POST /debug/test-alert/{ticker}?kind=price|volume|spread|volatility`)
+- **A manual test-trigger endpoint** (`POST /debug/test-alert/{ticker}?kind=price|volume|spread|volatility|afterhours_drift`)
   fires a real alert - through the same storage/broadcast/Slack path as a genuine
   detection - using a synthetic value computed against the current baseline. It's
   read-only against the baseline itself, so demoing the alert path doesn't skew real
@@ -186,13 +201,13 @@ evening or on a weekend, set `MARKET_HOURS_ONLY=false` in `.env`.
 - `GET /alerts` - recent alerts
 - `GET /alerts/{id}` - a single alert's full context (signals/baseline snapshot at trigger
   time) plus a nearby slice of `price_history` for a context chart
-- `GET /tickers/{ticker}/baseline` - current rolling mean/stddev for a ticker
+- `GET /tickers/{ticker}/baseline` - current decayed mean/stddev for a ticker
 - `GET /tickers/{ticker}/history?range=1D|1W|1M|3M|1Y` - OHLC price series for the ticker
   detail chart
 - `GET /tickers/{ticker}/fundamentals` - recent dividends + next earnings date/estimate
 - `GET /config` - current alert thresholds
 - `POST /config` - update one or more thresholds (auth required, same as test-alert)
-- `POST /debug/test-alert/{ticker}?kind=price|volume|spread|volatility` - demo/testing
+- `POST /debug/test-alert/{ticker}?kind=price|volume|spread|volatility|afterhours_drift` - demo/testing
   only, see above
 - `WS /ws/alerts` - live price ticks + alert stream (what the dashboard subscribes to)
 
@@ -275,6 +290,9 @@ awake and monitored, add it as a Pulse target and set `PULSE_URL` and `PULSE_KEY
 
 ## Ideal next steps
 
+- Score percent change (returns) instead of price level. The decayed mean already follows
+  a drifting stock, but returns are the standard way to compare moves across tickers and
+  price levels.
 - Batch multi-symbol requests where the provider supports it, and move polling from a
   single loop to a queue of per-ticker jobs pulled by multiple workers - the path to
   scaling from a handful of tickers to hundreds.
