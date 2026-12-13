@@ -138,7 +138,7 @@ def _describe_signal(name: str, z: float, price: float, volume: float, spread: f
 
     Parameters
     ----------
-    name : {"price", "volume", "spread", "volatility"} (after-hours drift is described by_describe_drift)
+    name : {"price", "volume", "spread", "volatility"} (after-hours drift is described by `_describe_drift`)
     z : float
     price, volume, spread : float
 
@@ -299,6 +299,7 @@ async def process_price(ticker: str, price_data: dict, *, persist_price_history:
             "kind": result.kind,
             "signals": result.signals,
             "stale_count": result.stale_count,
+            "drift": result.drift,
             "baseline": result.baseline_snapshot,
             "price": price,
             "volume": volume,
