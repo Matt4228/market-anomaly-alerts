@@ -136,7 +136,8 @@ def _check_drift(baseline: TickerBaseline, price: float, zscore_threshold: float
     """
     gap_pct = abs(price - baseline.last_price) / baseline.last_price
     if baseline.gap_count >= settings.afterhours_drift_min_sessions:
-        z = abs(gap_pct - baseline.gap_mean) / _effective_stddev(baseline.gap_stddev, 1.0)
+        # One-sided: gap_pct is already a size, so only a bigger-than-usual gap is unusual
+        z = (gap_pct - baseline.gap_mean) / _effective_stddev(baseline.gap_stddev, 1.0)
         fired = z >= zscore_threshold
     else:
         z = None

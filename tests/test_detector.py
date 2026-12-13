@@ -234,3 +234,9 @@ def test_synthetic_drift_learned_lands_past_threshold(db_session):
     result = synthetic_anomalous_sample(db_session, "AAPL", zscore_threshold=3.0, kind="afterhours_drift")
     assert result["learning"] is False
     assert result["z_score"] == pytest.approx(4.0)  # threshold + 1, same as the other kinds
+
+
+def test_learned_drift_quiet_when_the_open_is_calmer_than_usual(db_session):
+    _learned_baseline(db_session, gap_variance=0.001**2)
+    result = _tick_at(db_session, ny(2026, 10, 22, 9, 35), 100.0)  # gap 0%: 5 std devs *below* the usual 0.5%
+    assert "afterhours_drift" not in result.kind
